@@ -1,14 +1,16 @@
 import { isRateLimited, clientKeyFor } from "../_lib/rateLimit.js";
 import { requireAdminOrFlag } from "../_lib/featureFlags.js";
 import { withConnection, friendlyConnectionError } from "../_lib/migration/mssqlClient.js";
-import { splitQueries, parseQuery } from "../_lib/migration/parseQuery.js";
-import { resolveTables } from "../_lib/migration/resolveTables.js";
+import { parseQuery } from "../_lib/migration/parseQuery.js";
+import { planTables } from "../_lib/migration/resolveTables.js";
 import { executeTableStatements } from "../_lib/migration/executeTable.js";
 import { buildProcScript } from "../_lib/migration/buildInsert.js";
 import { decryptCreds } from "../_lib/migration/decryptCreds.js";
 
-const MAX_QUERIES = 50;
-const MAX_TOTAL_QUERY_LENGTH = 200_000;
+// Same caps as generate.js — rows are streamed, so these only guard the
+// request body (kept under Vercel's 4.5 MB limit).
+const MAX_QUERIES = 20_000;
+const MAX_TOTAL_QUERY_LENGTH = 4_000_000;
 
 function validateCreds(creds, label) {
   const { server, database, username, password, port } = creds || {};
@@ -109,34 +111,63 @@ export default async function handler(req, res) {
     parsedQueries.push(parsed);
   }
 
+  let aborted = false;
+  res.on("close", () => { if (!res.writableFinished) aborted = true; });
+  const isAborted = () => aborted;
+
+  // Progress is streamed as newline-delimited JSON so the UI can show live
+  // row counts and the connection never sits idle for minutes:
+  //   {"type":"progress","schema","table","rows"}   (throttled)
+  //   {"type":"result","schema","table","ok",...}   (one per finished table)
+  //   {"type":"done"}
+  const send = (obj) => { if (!aborted) res.write(JSON.stringify(obj) + "\n"); };
+  const noTimeout = { requestTimeout: 0 };
+
   try {
-    const results = await withConnection(validated.source, (sourcePool) =>
+    await withConnection(validated.source, (sourcePool) =>
       withConnection(validated.target, async (targetPool) => {
-        const tables = await resolveTables(sourcePool, targetPool, parsedQueries);
+        const tables = await planTables(sourcePool, targetPool, parsedQueries);
+
+        // Planning succeeded — from here on we stream.
+        res.status(200);
+        res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-transform");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
 
         // Tables run sequentially, each in its own transaction (see
         // executeTableStatements) — a failure on one table stops the
         // run and leaves later tables untouched, while every table that
-        // already committed stays committed. The response reports
-        // exactly how far it got so the admin knows what to re-run.
-        const outcomes = [];
+        // already committed stays committed. The stream reports exactly
+        // how far it got so the admin knows what to re-run.
         for (const t of tables) {
+          if (aborted) return;
           try {
             if (t.isProc) {
               // For stored procedures, run the CREATE OR ALTER PROCEDURE script directly.
-              const script = buildProcScript(t);
+              // buildProcScript ends with an SSMS-only "GO" separator the driver can't parse.
+              const script = buildProcScript(t).replace(/\r?\nGO\s*$/, "");
               await targetPool.request().batch(script);
-              outcomes.push({ schema: t.schema, table: t.table, ok: true, rowsInserted: 0, rowsDeleted: 0 });
+              send({ type: "result", schema: t.schema, table: t.table, ok: true, rowsAffected: 0 });
             } else {
-              const outcome = await executeTableStatements(targetPool, {
+              let lastSent = 0;
+              const outcome = await executeTableStatements(sourcePool, targetPool, {
                 ...t,
                 includeDelete: validated.includeDelete,
                 includeIdentityInsert: validated.includeIdentityInsert,
+                isAborted,
+                onProgress: (rows) => {
+                  const now = Date.now();
+                  if (now - lastSent < 750) return;
+                  lastSent = now;
+                  send({ type: "progress", schema: t.schema, table: t.table, rows });
+                },
               });
-              outcomes.push(outcome);
+              send({ type: "result", ...outcome });
             }
           } catch (err) {
-            outcomes.push({
+            send({
+              type: "result",
               schema: t.schema,
               table: t.table,
               ok: false,
@@ -144,16 +175,19 @@ export default async function handler(req, res) {
             });
             // Stop at the first failure — later tables in the list are
             // simply never attempted, not run-and-ignored.
-            return outcomes;
+            return;
           }
         }
-        return outcomes;
-      }),
+      }, noTimeout),
+      noTimeout,
     );
-
-    const allOk = results.every((r) => r.ok);
-    return res.status(allOk ? 200 : 207).json({ results });
+    send({ type: "done" });
+    return res.end();
   } catch (err) {
+    if (res.headersSent) {
+      send({ type: "fatal", error: err.userFacing ? err.message : friendlyConnectionError(err) });
+      return res.end();
+    }
     if (err.userFacing) {
       return res.status(400).json({ error: err.message });
     }

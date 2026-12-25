@@ -4,7 +4,12 @@ import sql from "mssql";
 // fresh per request and closed at the end — the target server, database,
 // and credentials differ on every call (whatever the user typed into the
 // form), so there's nothing safe to reuse across requests.
-export async function withConnection(creds, fn) {
+//
+// `requestTimeout` defaults to 30s for short metadata calls; the streaming
+// migration endpoints pass 0 (no per-request timeout) because a single
+// SELECT over millions of rows legitimately runs for minutes — the
+// function-level maxDuration is the real ceiling there.
+export async function withConnection(creds, fn, { requestTimeout = 30000 } = {}) {
   const config = {
     server: creds.server,
     database: creds.database,
@@ -12,7 +17,7 @@ export async function withConnection(creds, fn) {
     password: creds.password,
     port: Number(creds.port) || 1433,
     connectionTimeout: 5000,
-    requestTimeout: 30000,
+    requestTimeout,
     options: {
       encrypt: false,
       trustServerCertificate: true,

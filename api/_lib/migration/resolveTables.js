@@ -50,24 +50,57 @@ async function fetchProcDefinition(pool, schema, proc) {
   return result.recordset.length > 0 ? result.recordset[0].definition : null;
 }
 
-// For each parsed query, reads rows from `sourcePool` and resolves the
-// column list to use — the target's own column types/identity flags when
-// `targetPool` is given (catches a missing/mismatched column before
-// anything is generated or run), otherwise the source's. Shared by both
-// the generate (text-only) and execute (actually runs it) endpoints so
-// they can never disagree about what a table's migration consists of.
-export async function resolveTables(sourcePool, targetPool, parsedQueries) {
-  const usingTarget = !!targetPool;
-  const results = [];
+const METADATA_CONCURRENCY = 8;
 
-  for (const { schema, table, whereClause, selectText, fullTable } of parsedQueries) {
-    // For bare names, check what the object actually is in the source DB.
-    let execText = selectText;
-    let resolvedSchema = schema;
-    let resolvedTable = table;
+// Caches the *promise* for a key so concurrent / repeated lookups of the
+// same table (very common when thousands of queries hit a handful of
+// tables with different WHERE clauses) cost one round trip total.
+function memoized(cache, key, fn) {
+  let p = cache.get(key);
+  if (!p) {
+    p = fn();
+    cache.set(key, p);
+  }
+  return p;
+}
+
+// Runs `worker` over `items` with at most `limit` in flight, preserving
+// result order.
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await worker(items[i], i);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+// Metadata-only planning pass. For each parsed query it resolves what the
+// migration consists of — the column list (the target's own column
+// types/identity flags when `targetPool` is given, which also catches a
+// missing/mismatched column before anything is generated or run), or the
+// stored procedure definition — but does NOT read any data rows. Row data
+// is streamed later, batch by batch (see streamRows.js), so memory stays
+// flat no matter how many rows a query returns. Shared by both the
+// generate and execute endpoints so they can never disagree about what a
+// table's migration consists of.
+export async function planTables(sourcePool, targetPool, parsedQueries) {
+  const usingTarget = !!targetPool;
+  const objTypeCache = new Map();
+  const procCache = new Map();
+  const sourceColsCache = new Map();
+  const targetColsCache = new Map();
+
+  const planOne = async ({ schema, table, whereClause, selectText, fullTable }) => {
+    const key = `${schema}.${table}`.toLowerCase();
 
     if (fullTable) {
-      const objType = await resolveObjectType(sourcePool, schema, table);
+      // For bare names, check what the object actually is in the source DB.
+      const objType = await memoized(objTypeCache, key, () => resolveObjectType(sourcePool, schema, table));
       if (!objType) {
         throw Object.assign(
           new Error(`Object not found in source database: ${schema}.${table}`),
@@ -76,44 +109,42 @@ export async function resolveTables(sourcePool, targetPool, parsedQueries) {
       }
       if (objType === "proc") {
         // Stored procedure — read its definition and output CREATE OR ALTER PROCEDURE.
-        const definition = await fetchProcDefinition(sourcePool, schema, table);
+        const definition = await memoized(procCache, key, () => fetchProcDefinition(sourcePool, schema, table));
         if (!definition) {
           throw Object.assign(
             new Error(`Could not read definition for stored procedure [${schema}].[${table}]. Check permissions on sys.sql_modules.`),
             { userFacing: true },
           );
         }
-        results.push({ schema, table, isProc: true, procDefinition: definition });
-        continue;
+        return { schema, table, isProc: true, procDefinition: definition };
       }
       // It's a table/view — fall through with SELECT * (no WHERE = full table).
     }
 
-    const sourceColumns = await fetchColumns(sourcePool, resolvedSchema, resolvedTable);
+    const sourceColumns = await memoized(sourceColsCache, key, () => fetchColumns(sourcePool, schema, table));
     if (sourceColumns.length === 0) {
-      throw Object.assign(new Error(`Table not found in source: ${resolvedSchema}.${resolvedTable}`), { userFacing: true });
+      throw Object.assign(new Error(`Table not found in source: ${schema}.${table}`), { userFacing: true });
     }
 
     let columns = sourceColumns;
     if (usingTarget) {
-      const targetColumns = await fetchColumns(targetPool, resolvedSchema, resolvedTable);
+      const targetColumns = await memoized(targetColsCache, key, () => fetchColumns(targetPool, schema, table));
       if (targetColumns.length === 0) {
-        throw Object.assign(new Error(`Table not found in target: ${resolvedSchema}.${resolvedTable}`), { userFacing: true });
+        throw Object.assign(new Error(`Table not found in target: ${schema}.${table}`), { userFacing: true });
       }
       const targetByName = new Map(targetColumns.map((c) => [c.name.toLowerCase(), c]));
       const missing = sourceColumns.filter((c) => !targetByName.has(c.name.toLowerCase()));
       if (missing.length > 0) {
         throw Object.assign(
-          new Error(`Target table ${resolvedSchema}.${resolvedTable} is missing column(s): ${missing.map((c) => c.name).join(", ")}`),
+          new Error(`Target table ${schema}.${table} is missing column(s): ${missing.map((c) => c.name).join(", ")}`),
           { userFacing: true },
         );
       }
       columns = sourceColumns.map((c) => targetByName.get(c.name.toLowerCase()));
     }
 
-    const rowsResult = await sourcePool.request().query(execText);
-    results.push({ schema: resolvedSchema, table: resolvedTable, whereClause, columns, rows: rowsResult.recordset });
-  }
+    return { schema, table, whereClause, selectText, columns };
+  };
 
-  return results;
+  return mapLimit(parsedQueries, METADATA_CONCURRENCY, planOne);
 }

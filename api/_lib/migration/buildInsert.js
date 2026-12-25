@@ -68,107 +68,150 @@ export function buildProcScript({ schema, table, procDefinition }) {
   return lines.join("\n");
 }
 
-// Builds one full migration script section for a single table: header
-// comment, DELETE, IDENTITY_INSERT toggle (only if needed), and one
-// INSERT per row — all wrapped in its own transaction with TRY/CATCH, so
-// if any statement fails partway through when the script is actually run
-// (a constraint violation, a duplicate key, a truncated value, a dropped
-// connection), that table's changes are rolled back automatically rather
-// than leaving the target half-migrated (deleted rows with only some of
-// their replacements inserted). Each table is independent: one table's
-// rollback doesn't affect another table's already-committed section.
-// `includeDelete`/`includeIdentityInsert` let the caller omit either
-// section entirely (e.g. an append-only migration with no delete, or a
-// table the user knows has no identity column).
-export function buildTableScript({
-  schema,
-  table,
-  whereClause,
-  columns,
-  rows,
-  includeDelete = true,
-  includeIdentityInsert = true,
-  isProc = false,
-}) {
-  const identityCol = columns.find((c) => c.isIdentity);
-  // Only use IDENTITY_INSERT if every row has a non-null value for the identity
-  // column — SQL Server rejects NULL as an explicit identity value.
-  const hasIdentity =
-    includeIdentityInsert &&
-    !!identityCol &&
-    rows.every((r) => r[identityCol.name] !== null && r[identityCol.name] !== undefined);
-  // When identity col has NULLs, omit it from INSERT so SQL Server auto-assigns.
-  const insertColumns = hasIdentity || !identityCol
-    ? columns
-    : columns.filter((c) => !c.isIdentity);
-  const columnList = insertColumns.map((c) => `[${c.name}]`).join(",");
-  const qualified = `${schema}.${table}`;
+// Soft cap on the size of one INSERT statement's text. Wide rows or
+// blob/hex columns could otherwise make a 1000-row statement many MB.
+const MAX_INSERT_CHARS = 1_500_000;
+
+function transactionName(schema, table) {
   // SQL Server limits transaction names to 32 characters — truncate and
   // append a short hash so names stay unique even after truncation.
-  const rawTxnName = `Migrate_${schema}_${table}`.replace(/[^A-Za-z0-9_]/g, "_");
-  const txnName = rawTxnName.length <= 32
-    ? rawTxnName
-    : rawTxnName.slice(0, 28) + "_" + Math.abs(
-        rawTxnName.split("").reduce((h, c) => (Math.imul(31, h) + c.charCodeAt(0)) | 0, 0)
-      ).toString(36).slice(0, 3);
+  const raw = `Migrate_${schema}_${table}`.replace(/[^A-Za-z0-9_]/g, "_");
+  if (raw.length <= 32) return raw;
+  return raw.slice(0, 28) + "_" + Math.abs(
+    raw.split("").reduce((h, c) => (Math.imul(31, h) + c.charCodeAt(0)) | 0, 0),
+  ).toString(36).slice(0, 3);
+}
 
-  const lines = [];
-  lines.push("-- --------------------------------------------------------");
-  lines.push(`-- Table  : ${qualified}${isProc ? " (via stored procedure)" : ""}`);
+// Turns batches of rows into SQL statements, shared by the script
+// generator (which writes the text out) and the executor (which runs it),
+// so the two can never disagree. Rows are consumed batch by batch — nothing
+// here needs the whole table in memory.
+//
+// Multi-row `INSERT ... VALUES (...),(...)` is used instead of one INSERT
+// per row: far less text to ship/parse, and an order of magnitude faster
+// to execute on the target.
+//
+// IDENTITY_INSERT is decided per batch: SQL Server rejects an explicit NULL
+// identity value, so a batch containing one omits the identity column
+// (letting the server assign it) while all-non-null batches keep original
+// identity values. ON/OFF is only toggled when the mode actually changes.
+export function createInsertEmitter({ schema, table, columns, includeIdentityInsert = true }) {
+  const qualified = `${schema}.${table}`;
+  const identityCol = columns.find((c) => c.isIdentity);
+  const nonIdentityCols = columns.filter((c) => !c.isIdentity);
+  const listFor = (cols) => cols.map((c) => `[${c.name}]`).join(",");
+  const fullList = listFor(columns);
+  const slimList = listFor(nonIdentityCols);
+  let identityOn = false;
+  let rowCount = 0;
+
+  function* insertsFor(rows, cols, list) {
+    let tuples = [];
+    let size = 0;
+    const flush = () =>
+      `  INSERT INTO [${schema}].[${table}](${list})VALUES\n${tuples.join(",\n")}`;
+    for (const row of rows) {
+      const tuple = "(" + cols.map((c) => formatValue(row[c.name], c.dataType)).join(",") + ")";
+      if (tuples.length && size + tuple.length > MAX_INSERT_CHARS) {
+        yield flush();
+        tuples = [];
+        size = 0;
+      }
+      tuples.push(tuple);
+      size += tuple.length + 2;
+    }
+    if (tuples.length) yield flush();
+  }
+
+  return {
+    qualified,
+    get rowCount() { return rowCount; },
+    get hasIdentity() { return !!identityCol; },
+
+    // Statements for one batch of rows, in execution order.
+    statementsForBatch(rows) {
+      const out = [];
+      const useIdentity =
+        includeIdentityInsert &&
+        !!identityCol &&
+        rows.every((r) => r[identityCol.name] !== null && r[identityCol.name] !== undefined);
+
+      if (useIdentity && !identityOn) {
+        out.push(`  SET IDENTITY_INSERT ${qualified} ON`);
+        identityOn = true;
+      } else if (!useIdentity && identityOn) {
+        out.push(`  SET IDENTITY_INSERT ${qualified} OFF`);
+        identityOn = false;
+      }
+
+      const cols = useIdentity || !identityCol ? columns : nonIdentityCols;
+      const list = useIdentity || !identityCol ? fullList : slimList;
+      for (const stmt of insertsFor(rows, cols, list)) out.push(stmt);
+      rowCount += rows.length;
+      return out;
+    },
+
+    // Statement(s) needed after the last batch (turn IDENTITY_INSERT off).
+    finishStatements() {
+      if (!identityOn) return [];
+      identityOn = false;
+      return [`  SET IDENTITY_INSERT ${qualified} OFF`];
+    },
+  };
+}
+
+// Script text that precedes a table's rows: header comment, TRY/BEGIN
+// TRANSACTION and the optional DELETE. (Row count isn't known up front
+// when streaming, so it is reported by the PRINT after the last INSERT.)
+export function tableScriptHead({ schema, table, whereClause, includeDelete = true }) {
+  const qualified = `${schema}.${table}`;
   const filterComment = whereClause
     ? `WHERE ${whereClause.replace(/\s*\n\s*/g, " ").replace(/\s+/g, " ").trim()}`
-    : isProc ? "(stored procedure — no DELETE generated)" : "(full table)";
-  lines.push(`-- Filter : ${filterComment}`);
-  lines.push(`-- Rows   : ${rows.length}`);
-  lines.push("-- --------------------------------------------------------");
-  lines.push("");
-  lines.push("BEGIN TRY");
-  lines.push(`  BEGIN TRANSACTION ${txnName}`);
-  lines.push("");
-
+    : "(full table)";
+  const txnName = transactionName(schema, table);
+  const lines = [
+    "-- --------------------------------------------------------",
+    `-- Table  : ${qualified}`,
+    `-- Filter : ${filterComment}`,
+    "-- --------------------------------------------------------",
+    "",
+    "BEGIN TRY",
+    `  BEGIN TRANSACTION ${txnName}`,
+    "",
+  ];
   if (includeDelete && whereClause !== null) {
-    const deleteStmt = whereClause
-      ? `  DELETE FROM ${qualified} WHERE ${whereClause}`
-      : `  DELETE FROM ${qualified}`;
-    lines.push(deleteStmt);
+    lines.push(whereClause ? `  DELETE FROM ${qualified} WHERE ${whereClause}` : `  DELETE FROM ${qualified}`);
     lines.push("");
   }
+  return lines.join("\n") + "\n";
+}
 
-  if (hasIdentity) {
-    lines.push(`  SET IDENTITY_INSERT ${qualified} ON`);
-    lines.push("");
-  }
-
-  for (const row of rows) {
-    const values = insertColumns.map((c) => formatValue(row[c.name], c.dataType)).join(",");
-    lines.push(`  INSERT INTO [${schema}].[${table}](${columnList})VALUES(${values})`);
-  }
-  lines.push("");
-
-  if (hasIdentity) {
-    lines.push(`  SET IDENTITY_INSERT ${qualified} OFF`);
-    lines.push("");
-  }
-
-  lines.push(`  COMMIT TRANSACTION ${txnName}`);
-  lines.push(`  PRINT 'OK: ${qualified} — ${rows.length} row(s) migrated.'`);
-  lines.push("END TRY");
-  lines.push("BEGIN CATCH");
-  lines.push("  DECLARE @ErrMsg NVARCHAR(4000) = ERROR_MESSAGE()");
-  lines.push("  DECLARE @ErrSev INT = ERROR_SEVERITY()");
-  lines.push("  DECLARE @ErrSta INT = ERROR_STATE()");
-  // XACT_STATE() = 1  → committable, roll back by name
-  // XACT_STATE() = -1 → doomed (e.g. FK violation killed it), must ROLLBACK without name
-  // XACT_STATE() = 0  → no active transaction, nothing to roll back
-  lines.push(`  IF XACT_STATE() = 1 ROLLBACK TRANSACTION ${txnName}`);
-  lines.push(`  IF XACT_STATE() = -1 ROLLBACK`);
-  if (hasIdentity) {
-    lines.push(`  SET IDENTITY_INSERT ${qualified} OFF`);
-  }
-  lines.push(`  PRINT 'ROLLED BACK: ${qualified} — ' + @ErrMsg`);
-  lines.push("  RAISERROR(@ErrMsg, @ErrSev, @ErrSta);");
-  lines.push("END CATCH");
-  lines.push("GO");
-
+// Script text after a table's last INSERT: commit, success PRINT, and the
+// CATCH block that rolls the whole table back on any failure.
+export function tableScriptTail({ schema, table, rowCount, hasIdentity }) {
+  const qualified = `${schema}.${table}`;
+  const txnName = transactionName(schema, table);
+  const lines = [
+    "",
+    `  COMMIT TRANSACTION ${txnName}`,
+    `  PRINT 'OK: ${qualified} — ${rowCount} row(s) migrated.'`,
+    "END TRY",
+    "BEGIN CATCH",
+    "  DECLARE @ErrMsg NVARCHAR(4000) = ERROR_MESSAGE()",
+    "  DECLARE @ErrSev INT = ERROR_SEVERITY()",
+    "  DECLARE @ErrSta INT = ERROR_STATE()",
+    // XACT_STATE() = 1  → committable, roll back by name
+    // XACT_STATE() = -1 → doomed (e.g. FK violation killed it), must ROLLBACK without name
+    // XACT_STATE() = 0  → no active transaction, nothing to roll back
+    `  IF XACT_STATE() = 1 ROLLBACK TRANSACTION ${txnName}`,
+    "  IF XACT_STATE() = -1 ROLLBACK",
+  ];
+  if (hasIdentity) lines.push(`  SET IDENTITY_INSERT ${qualified} OFF`);
+  lines.push(
+    `  PRINT 'ROLLED BACK: ${qualified} — ' + @ErrMsg`,
+    "  RAISERROR(@ErrMsg, @ErrSev, @ErrSta);",
+    "END CATCH",
+    "GO",
+  );
   return lines.join("\n");
 }

@@ -1,4 +1,8 @@
 {
+  "functions": {
+    "api/migration/generate.js": { "maxDuration": 300 },
+    "api/migration/execute.js": { "maxDuration": 300 }
+  },
   "rewrites": [
     { "source": "/api/share/:id", "destination": "/api/share?id=:id" },
     { "source": "/api/admin/shares/:id", "destination": "/api/admin/shares?id=:id" },

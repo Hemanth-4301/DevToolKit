@@ -54,6 +54,16 @@ function loadStoredCreds(key) {
   }
 }
 
+const MAX_COPY_BYTES = 8 * 1024 * 1024;
+const MAX_RENDERED_RESULTS = 500;
+
+function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
 const GENERATE_STEPS = [
   "Connecting to source database...",
   "Reading table columns...",
@@ -143,7 +153,12 @@ export default function MigrationGenerator() {
   const [generating, setGenerating] = useState(false);
   const [generateStep, setGenerateStep] = useState(0);
   const [generateError, setGenerateError] = useState(null);
+  // `script` is only a preview (first ~512 KB) — the full script can be
+  // gigabytes and lives in `scriptBlob`, never as one JS string.
   const [script, setScript] = useState("");
+  const [scriptBlob, setScriptBlob] = useState(null);
+  const [previewTruncated, setPreviewTruncated] = useState(false);
+  const [generateBytes, setGenerateBytes] = useState(0);
   const [copied, setCopied] = useState(false);
   const [generatedQueries, setGeneratedQueries] = useState(null);
 
@@ -152,6 +167,7 @@ export default function MigrationGenerator() {
   const [executeStep, setExecuteStep] = useState(0);
   const [executeError, setExecuteError] = useState(null);
   const [executeResults, setExecuteResults] = useState(null);
+  const [executeLive, setExecuteLive] = useState({ done: 0, current: null });
 
   const updateCred = (field, value) => {
     setCreds((prev) => ({ ...prev, [field]: value }));
@@ -206,6 +222,7 @@ export default function MigrationGenerator() {
     setGenerating(true);
     setGenerateError(null);
     setGenerateStep(0);
+    setGenerateBytes(0);
     setExecuteResults(null);
     setExecuteError(null);
 
@@ -220,8 +237,11 @@ export default function MigrationGenerator() {
         queries,
         includeDelete,
         includeIdentityInsert,
+        onProgress: ({ bytes }) => setGenerateBytes(bytes),
       });
-      setScript(result.script || "");
+      setScript(result.preview || "");
+      setScriptBlob(result.blob);
+      setPreviewTruncated(result.previewTruncated);
       setGeneratedQueries(queries);
 
       // Save server/db/username but NEVER the password — passwords must
@@ -248,30 +268,44 @@ export default function MigrationGenerator() {
     }
   };
 
-  const handleCopy = async () => {
-    if (!script) return;
-    await navigator.clipboard.writeText(script);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  // Copies the FULL script (not just the editor preview). Very large
+  // scripts can't sensibly go through the clipboard — point to Download.
+  const copyFullScript = async () => {
+    if (!scriptBlob) return false;
+    if (scriptBlob.size > MAX_COPY_BYTES) {
+      addToast({ title: `Script is ${formatBytes(scriptBlob.size)} — too large to copy. Use Download .sql.`, type: "error" });
+      return false;
+    }
+    await navigator.clipboard.writeText(await scriptBlob.text());
     addToast({ title: "Script copied!", type: "success" });
+    return true;
+  };
+
+  const handleCopy = async () => {
+    if (await copyFullScript()) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }
   };
 
   const handleClearScript = () => {
     setScript("");
+    setScriptBlob(null);
+    setPreviewTruncated(false);
     setGeneratedQueries(null);
     setExecuteResults(null);
     setExecuteError(null);
   };
 
   const handleDownload = () => {
-    if (!script) return;
-    const blob = new Blob([script], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
+    if (!scriptBlob) return;
+    const url = URL.createObjectURL(scriptBlob);
     const a = document.createElement("a");
     a.href = url;
     a.download = "migration.sql";
     a.click();
-    URL.revokeObjectURL(url);
+    // Revoking immediately can cancel a large download — give it time.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   const handleExecute = async () => {
@@ -280,6 +314,7 @@ export default function MigrationGenerator() {
     setExecuteError(null);
     setExecuteResults(null);
     setExecuteStep(0);
+    setExecuteLive({ done: 0, current: null });
 
     const stepTimer = setInterval(() => {
       setExecuteStep((s) => Math.min(s + 1, GENERATE_STEPS.length - 1));
@@ -292,6 +327,8 @@ export default function MigrationGenerator() {
         queries: generatedQueries,
         includeDelete,
         includeIdentityInsert,
+        onProgress: (p) => setExecuteLive((l) => ({ ...l, current: p })),
+        onResult: () => setExecuteLive((l) => ({ done: l.done + 1, current: null })),
       });
       setExecuteResults(result.results || []);
       const allOk = (result.results || []).every((r) => r.ok);
@@ -529,10 +566,15 @@ export default function MigrationGenerator() {
       </div>
 
       {/* ── Generating overlay ── */}
-      {generating && <GeneratingOverlay step={generateStep} />}
+      {generating && (
+        <GeneratingOverlay
+          step={generateStep}
+          detail={generateBytes > 0 ? `${formatBytes(generateBytes)} generated so far…` : null}
+        />
+      )}
 
       {/* ── Generated Script ── */}
-      {script && !generating && (
+      {script && scriptBlob && !generating && (
         <div className="rounded-xl border border-border bg-card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-border">
             <div className="flex items-center gap-2">
@@ -540,6 +582,9 @@ export default function MigrationGenerator() {
               <h3 className="text-sm font-semibold">Generated Script</h3>
               {!generatedQueries && (
                 <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-500 border border-amber-500/20">Stale — re-generate</span>
+              )}
+              {scriptBlob.size > 0 && (
+                <span className="text-xs text-muted-foreground">{formatBytes(scriptBlob.size)}</span>
               )}
             </div>
             <div className="flex items-center gap-1">
@@ -596,8 +641,7 @@ export default function MigrationGenerator() {
                 }
                 return;
               }
-              navigator.clipboard.writeText(script);
-              addToast({ title: "Script copied!", type: "success" });
+              copyFullScript();
             }}
           >
             <CodeMirror
@@ -607,11 +651,26 @@ export default function MigrationGenerator() {
               basicSetup={{ lineNumbers: true, foldGutter: false, highlightActiveLine: false }}
             />
           </div>
+          {previewTruncated && (
+            <div className="px-4 py-2.5 border-t border-border bg-muted/30 text-xs text-muted-foreground">
+              Showing the first part of the script only — the full {formatBytes(scriptBlob.size)} is kept for Copy / Download .sql.
+            </div>
+          )}
         </div>
       )}
 
       {/* ── Executing overlay ── */}
-      {executing && <GeneratingOverlay step={executeStep} title="Executing on target database" />}
+      {executing && (
+        <GeneratingOverlay
+          step={executeStep}
+          title="Executing on target database"
+          detail={
+            executeLive.current
+              ? `${executeLive.done} table(s) done · ${executeLive.current.schema}.${executeLive.current.table}: ${executeLive.current.rows.toLocaleString()} rows`
+              : `${executeLive.done} table(s) done`
+          }
+        />
+      )}
 
       {/* ── Execute error ── */}
       {executeError && !executing && (
@@ -636,7 +695,12 @@ export default function MigrationGenerator() {
             </span>
           </div>
           <div className="divide-y divide-border">
-            {executeResults.map((r, i) => (
+            {executeResults
+              .map((r, i) => [r, i])
+              // Thousands of rows would freeze the page: always show
+              // failures, then cap the successes.
+              .filter(([r, i]) => !r.ok || i < MAX_RENDERED_RESULTS)
+              .map(([r, i]) => (
               <div key={`${r.schema}.${r.table}-${i}`} className={cn(
                 "flex items-center gap-3 px-4 py-3 text-xs",
                 r.ok ? "bg-green-500/5" : "bg-red-500/5"
@@ -648,12 +712,17 @@ export default function MigrationGenerator() {
                 <div className="flex-1 min-w-0">
                   <span className="font-mono font-medium text-foreground">{r.schema}.{r.table}</span>
                   {r.ok
-                    ? <span className="ml-2 text-muted-foreground">{r.rowsAffected} row(s) migrated</span>
+                    ? <span className="ml-2 text-muted-foreground">{(r.rowsAffected ?? 0).toLocaleString()} row(s) migrated</span>
                     : <span className="ml-2 text-red-400 truncate">{r.error}</span>
                   }
                 </div>
               </div>
             ))}
+            {executeResults.length > MAX_RENDERED_RESULTS && (
+              <div className="px-4 py-3 text-xs text-muted-foreground">
+                … and {executeResults.length - MAX_RENDERED_RESULTS} more result(s) not listed.
+              </div>
+            )}
           </div>
           {executeResults.some((r) => !r.ok) && (
             <div className="px-4 py-3 border-t border-border bg-muted/30 text-xs text-muted-foreground">
@@ -810,7 +879,7 @@ function ExecuteConfirmDialog({ tableCount, targetLabel, onCancel, onConfirm }) 
   );
 }
 
-function GeneratingOverlay({ step, title = "Generating migration script" }) {
+function GeneratingOverlay({ step, title = "Generating migration script", detail = null }) {
   return (
     <div className="relative overflow-hidden rounded-xl border border-border bg-card p-10 flex flex-col items-center justify-center gap-5">
       <div className="migration-liquid-loader">
@@ -818,7 +887,7 @@ function GeneratingOverlay({ step, title = "Generating migration script" }) {
       </div>
       <div className="flex flex-col items-center gap-1.5 text-center">
         <span className="text-sm font-semibold">{title}</span>
-        <span className="text-xs text-muted-foreground transition-all duration-300">{GENERATE_STEPS[step]}</span>
+        <span className="text-xs text-muted-foreground transition-all duration-300">{detail || GENERATE_STEPS[step]}</span>
       </div>
     </div>
   );
